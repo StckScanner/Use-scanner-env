@@ -1,0 +1,621 @@
+import { useState, useEffect } from "react";
+import { Star, RefreshCw, X, AlertTriangle, Zap } from "lucide-react";
+
+// ============================================================
+// LOW-FLOAT RECON v2 — pre-dawn terminal
+// Prompt architecture & scoring rubric designed by Claude Fable 5.
+// Runtime scan engine: Claude Sonnet 4 (artifact API).
+// ============================================================
+
+const MODEL = "claude-sonnet-4-20250514";
+
+// ---------- Eastern Time helpers ----------
+function etParts(d = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    weekday: "short",
+    hour: "numeric",
+    minute: "numeric",
+    hour12: false,
+  }).formatToParts(d);
+  const get = (t) => parts.find((p) => p.type === t)?.value || "0";
+  return {
+    wd: get("weekday"),
+    h: parseInt(get("hour"), 10) % 24, // some engines emit "24" at midnight
+    m: parseInt(get("minute"), 10),
+  };
+}
+
+function marketPhase({ wd, h, m }) {
+  if (wd === "Sat" || wd === "Sun") return "CLOSED · WEEKEND";
+  const t = h * 60 + m;
+  if (t < 240) return "OVERNIGHT";
+  if (t < 570) return "PRE-MARKET";
+  if (t < 960) return "MARKET OPEN";
+  if (t < 1200) return "AFTER-HOURS";
+  return "OVERNIGHT";
+}
+
+function dawnProgress({ wd, h, m }) {
+  if (wd === "Sat" || wd === "Sun") return 0;
+  const t = h * 60 + m;
+  return Math.max(0, Math.min(1, (t - 240) / (570 - 240)));
+}
+
+function etDateString() {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    dateStyle: "full",
+  }).format(new Date());
+}
+
+function etClock({ h, m }) {
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")} ET`;
+}
+
+// ---------- Claude API ----------
+async function callClaude(prompt) {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: MODEL,
+      max_tokens: 1000,
+      messages: [{ role: "user", content: prompt }],
+      tools: [{ type: "web_search_20250305", name: "web_search" }],
+    }),
+  });
+  if (!res.ok) throw new Error("Scan engine returned " + res.status + ". Run it again.");
+  const data = await res.json();
+  return (data.content || [])
+    .filter((b) => b.type === "text")
+    .map((b) => b.text)
+    .join("\n");
+}
+
+function extractJSON(text) {
+  const cleaned = text
+    .replace(/<\/?(?:antml:)?cite[^>]*>/g, "")
+    .replace(/```json|```/g, "")
+    .trim();
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start === -1 || end === -1) throw new Error("No structured data in response. Run the scan again.");
+  return JSON.parse(cleaned.slice(start, end + 1));
+}
+
+// ---------- Fable-designed prompts ----------
+function scanPrompt(dateStr) {
+  return `You are the scan engine of a pre-market LOW-FLOAT stock screener built for an experienced momentum trader. Today is ${dateStr} (US/Eastern).
+
+Use web search to find US exchange-listed stocks (NYSE/NASDAQ only — never OTC) moving in TODAY'S pre-market session that meet:
+- Float under 20M shares (under 10M strongly preferred)
+- Price between $1 and $20
+- Pre-market gap up over 8% that is HOLDING near pre-market highs. Gap-and-hold beats gap-and-fade — a name dumping off its spike is late, not early.
+- Volume that proves rotation is underway: pre-market volume alone at 10%+ of float, or 5x+ its normal pre-market volume
+- A fresh catalyst within ~24 hours, graded by tier:
+  Tier 1 (grade A): FDA/clinical win, M&A, contract with a NAMED counterparty and dollar value, earnings beat with raised guidance
+  Tier 2 (grade B-C): real but softer — analyst action, insider buying, sympathy move with a live sector driver
+  Tier 3 (grade D-F): vague partnership, buzzword PR with no dollars attached. Never score Tier 3 above 55.
+
+HARD EXCLUSIONS (kill-switch): just-priced offering, active ATM program, fresh S-3 takedown — AND serial diluters with a history of selling shares into prior spikes. Dilution into a gap is a trap, not a setup.
+
+Score each pick 0-100 on conviction: catalyst tier 40%, float tightness + rotation already underway 30%, gap structure (holding highs, clean levels) 20%, dilution safety 10%.
+
+Respond with ONLY raw JSON — no markdown fences, no preamble, no commentary:
+{"asOf":"<time observed, ET>","stale":false,"picks":[{"t":"TICK","p":"$X.XX","g":"+XX%","f":"X.XM","cat":"<one-line catalyst>","cg":"A","dil":"clean","rot":"high","score":88,"note":"<one-line trader read>"}]}
+
+Field rules: cg = catalyst grade A-F. dil = clean | risk | unknown. rot = estimated float rotation potential, low | med | high. Maximum 4 picks, ranked by score descending. Keep every string terse. If you cannot verify true live pre-market quotes, set "stale":true and use the freshest data found.`;
+}
+
+function divePrompt(ticker, dateStr) {
+  return `Deep-dive $${ticker} for a pre-market low-float momentum trader. Today is ${dateStr} (US/Eastern). Use web search.
+
+Investigate three things:
+1) The active catalyst and its credibility.
+2) DILUTION RISK — any S-3 shelf, ATM program, recent or likely offerings, history of selling into spikes, cash runway pressure.
+3) Key technical levels for a same-day trade. Entry must be a pullback or consolidation zone — never a chase of the spike high.
+
+Respond with ONLY raw JSON — no markdown fences, no preamble:
+{"t":"${ticker}","catalyst":"<2 terse sentences>","dilution":"<2 terse sentences>","entry":"<zone>","entryN":4.30,"stop":"<level>","stopN":3.95,"target":"<first target>","rr":"<reward:risk like 3.1:1>","risk":"<one-line biggest risk>","verdict":"go"}
+
+entryN and stopN are plain numbers (zone midpoint, stop level). DISCIPLINE RULES: verdict "go" REQUIRES reward:risk of at least 2:1 AND dilution that is not high-risk. If the name is extended far above any sane entry, verdict is "watch" — there is always another trade.
+
+verdict must be exactly one of: go | watch | avoid.`;
+}
+
+// ---------- visual tokens ----------
+const T = {
+  bg: "#0c0a07",
+  panel: "rgba(245,158,11,0.05)",
+  line: "rgba(245,158,11,0.18)",
+  lineSoft: "rgba(245,158,11,0.10)",
+  amber: "#f59e0b",
+  amberHot: "#fbbf24",
+  dim: "#a8a29e",
+  faint: "#57534e",
+};
+
+const scoreColor = (s) => (s >= 80 ? T.amberHot : s >= 60 ? T.amber : "#78716c");
+
+const gradeColor = (g) =>
+  g === "A" ? T.amberHot : g === "B" ? T.amber : g === "C" ? "#b45309" : "#78716c";
+
+const dilStyle = (d) =>
+  d === "clean"
+    ? { color: "#34d399", border: "1px solid rgba(52,211,153,0.35)" }
+    : d === "risk"
+    ? { color: "#f87171", border: "1px solid rgba(248,113,113,0.4)" }
+    : { color: T.faint, border: `1px solid ${T.lineSoft}` };
+
+const verdictStyle = (v) =>
+  v === "go"
+    ? { color: "#34d399", background: "rgba(52,211,153,0.08)", border: "1px solid rgba(52,211,153,0.35)" }
+    : v === "avoid"
+    ? { color: "#f87171", background: "rgba(248,113,113,0.08)", border: "1px solid rgba(248,113,113,0.4)" }
+    : { color: T.amberHot, background: "rgba(245,158,11,0.08)", border: `1px solid ${T.line}` };
+
+// ---------- small pieces ----------
+function Chip({ children, style }) {
+  return (
+    <span
+      className="font-mono text-xs px-2 py-0.5 rounded"
+      style={{ letterSpacing: "0.08em", ...style }}
+    >
+      {children}
+    </span>
+  );
+}
+
+function DawnMeter({ prog }) {
+  return (
+    <div>
+      <div
+        className="h-2 w-full rounded-full overflow-hidden"
+        style={{ background: "rgba(255,255,255,0.06)" }}
+      >
+        <div
+          className="h-full rounded-full"
+          style={{
+            width: `${Math.round(prog * 100)}%`,
+            background: "linear-gradient(90deg,#451a03,#b45309,#f59e0b,#fbbf24)",
+            boxShadow: prog > 0 ? "0 0 14px rgba(245,158,11,0.45)" : "none",
+            transition: "width 0.6s ease",
+          }}
+        />
+      </div>
+      <div className="flex justify-between mt-1 font-mono" style={{ fontSize: 10, color: T.faint }}>
+        <span>04:00</span>
+        <span style={{ color: T.dim }}>session dawn</span>
+        <span>09:30</span>
+      </div>
+    </div>
+  );
+}
+
+// ---------- main ----------
+export default function LowFloatRecon() {
+  const [picks, setPicks] = useState([]);
+  const [asOf, setAsOf] = useState("");
+  const [stale, setStale] = useState(false);
+  const [lastTs, setLastTs] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [watch, setWatch] = useState([]);
+  const [diveOpen, setDiveOpen] = useState(false);
+  const [diveTicker, setDiveTicker] = useState("");
+  const [dive, setDive] = useState(null);
+  const [diveLoading, setDiveLoading] = useState(false);
+  const [diveError, setDiveError] = useState("");
+  const [clock, setClock] = useState(etParts());
+  const [riskUsd, setRiskUsd] = useState("100");
+
+  // tick the ET clock
+  useEffect(() => {
+    const id = setInterval(() => setClock(etParts()), 30000);
+    return () => clearInterval(id);
+  }, []);
+
+  // restore last scan + watchlist
+  useEffect(() => {
+    (async () => {
+      try {
+        const r = await window.storage.get("lfr:lastscan", false);
+        if (r?.value) {
+          const d = JSON.parse(r.value);
+          setPicks(Array.isArray(d.picks) ? d.picks : []);
+          setAsOf(d.asOf || "");
+          setStale(!!d.stale);
+          setLastTs(d.ts || null);
+        }
+      } catch (e) {
+        // no prior scan stored — clean slate
+      }
+      try {
+        const w = await window.storage.get("lfr:watchlist", false);
+        if (w?.value) setWatch(JSON.parse(w.value));
+      } catch (e) {
+        // no watchlist yet
+      }
+      try {
+        const rk = await window.storage.get("lfr:risk", false);
+        if (rk?.value) setRiskUsd(rk.value);
+      } catch (e) {
+        // default risk stands
+      }
+    })();
+  }, []);
+
+  const runScan = async () => {
+    if (loading) return;
+    setLoading(true);
+    setError("");
+    try {
+      const text = await callClaude(scanPrompt(etDateString()));
+      const json = extractJSON(text);
+      const ps = Array.isArray(json.picks) ? json.picks.slice(0, 4) : [];
+      const ts = Date.now();
+      setPicks(ps);
+      setAsOf(json.asOf || "");
+      setStale(!!json.stale);
+      setLastTs(ts);
+      try {
+        await window.storage.set(
+          "lfr:lastscan",
+          JSON.stringify({ ts, picks: ps, asOf: json.asOf || "", stale: !!json.stale }),
+          false
+        );
+      } catch (e) {
+        // persistence failed — scan still usable this session
+      }
+    } catch (e) {
+      setError(e.message || "Scan failed. Run it again.");
+    }
+    setLoading(false);
+  };
+
+  const openDive = async (ticker) => {
+    setDiveTicker(ticker);
+    setDive(null);
+    setDiveError("");
+    setDiveOpen(true);
+    setDiveLoading(true);
+    try {
+      const text = await callClaude(divePrompt(ticker, etDateString()));
+      setDive(extractJSON(text));
+    } catch (e) {
+      setDiveError(e.message || "Deep-dive failed. Close and retry.");
+    }
+    setDiveLoading(false);
+  };
+
+  const toggleWatch = async (ticker) => {
+    const next = watch.includes(ticker) ? watch.filter((x) => x !== ticker) : [...watch, ticker];
+    setWatch(next);
+    try {
+      await window.storage.set("lfr:watchlist", JSON.stringify(next), false);
+    } catch (e) {
+      // persistence failed — state still updated for this session
+    }
+  };
+
+  const updateRisk = async (v) => {
+    setRiskUsd(v);
+    try {
+      await window.storage.set("lfr:risk", v, false);
+    } catch (e) {
+      // persistence failed — value stands for this session
+    }
+  };
+
+  const phase = marketPhase(clock);
+  const prog = dawnProgress(clock);
+
+  return (
+    <div className="min-h-screen w-full" style={{ background: T.bg, color: "#e7e5e4" }}>
+      <div className="max-w-md mx-auto px-4 pb-28 pt-5">
+        {/* header */}
+        <div className="flex items-start justify-between">
+          <div>
+            <div
+              className="font-mono font-bold"
+              style={{ color: T.amberHot, letterSpacing: "0.18em", fontSize: 15 }}
+            >
+              LOW-FLOAT RECON
+            </div>
+            <div className="font-mono" style={{ fontSize: 10, color: T.faint, letterSpacing: "0.14em" }}>
+              v2.1 · FABLE-DESIGNED · SONNET RUNTIME
+            </div>
+          </div>
+          <div className="text-right font-mono">
+            <div style={{ fontSize: 11, color: T.amber }}>{etClock(clock)}</div>
+            <div style={{ fontSize: 10, color: phase === "PRE-MARKET" ? T.amberHot : T.faint, letterSpacing: "0.1em" }}>
+              {phase}
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-4">
+          <DawnMeter prog={prog} />
+        </div>
+
+        {/* watchlist strip */}
+        {watch.length > 0 && (
+          <div className="mt-4">
+            <div className="font-mono mb-1" style={{ fontSize: 10, color: T.faint, letterSpacing: "0.14em" }}>
+              WATCHLIST — tap for deep-dive
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {watch.map((t) => (
+                <button
+                  key={t}
+                  onClick={() => openDive(t)}
+                  className="font-mono text-xs px-2 py-1 rounded"
+                  style={{ color: T.amberHot, border: `1px solid ${T.line}`, background: T.panel }}
+                >
+                  ${t}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* scan button */}
+        <button
+          onClick={runScan}
+          disabled={loading}
+          className="w-full mt-5 py-4 rounded-lg font-mono font-bold flex items-center justify-center gap-2"
+          style={{
+            background: loading ? "rgba(245,158,11,0.15)" : "linear-gradient(180deg,#f59e0b,#b45309)",
+            color: loading ? T.amber : "#1c1006",
+            letterSpacing: "0.12em",
+            fontSize: 13,
+            border: `1px solid ${T.line}`,
+            opacity: loading ? 0.9 : 1,
+          }}
+        >
+          {loading ? (
+            <>
+              <RefreshCw size={15} className="animate-spin" /> SCANNING THE TAPE…
+            </>
+          ) : (
+            <>
+              <Zap size={15} /> RUN PRE-MARKET SCAN
+            </>
+          )}
+        </button>
+
+        {/* status line */}
+        <div className="mt-2 font-mono flex items-center justify-between" style={{ fontSize: 10, color: T.faint }}>
+          <span>{lastTs ? `last scan ${new Date(lastTs).toLocaleTimeString()}` : "no scan yet today"}</span>
+          {asOf ? <span>data as of {asOf}</span> : null}
+        </div>
+
+        {/* stale + error banners */}
+        {stale && (
+          <div
+            className="mt-3 p-3 rounded-lg flex items-start gap-2 font-mono"
+            style={{ border: `1px solid ${T.line}`, background: T.panel, fontSize: 11, color: T.amberHot }}
+          >
+            <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+            <span>Quotes came from web search and may lag live pre-market. Verify price + volume on TradingView before any entry.</span>
+          </div>
+        )}
+        {error && (
+          <div
+            className="mt-3 p-3 rounded-lg font-mono"
+            style={{ border: "1px solid rgba(248,113,113,0.4)", background: "rgba(248,113,113,0.06)", fontSize: 11, color: "#f87171" }}
+          >
+            {error}
+          </div>
+        )}
+
+        {/* results */}
+        <div className="mt-4 flex flex-col gap-3">
+          {picks.length === 0 && !loading && !error && (
+            <div
+              className="p-5 rounded-lg font-mono text-center"
+              style={{ border: `1px dashed ${T.line}`, color: T.dim, fontSize: 12, lineHeight: 1.7 }}
+            >
+              The tape is dark. Run the scan to sweep for sub-20M float gappers with live catalysts.
+            </div>
+          )}
+
+          {picks.map((p, i) => (
+            <button
+              key={p.t || i}
+              onClick={() => openDive(p.t)}
+              className="text-left p-4 rounded-lg w-full"
+              style={{ background: T.panel, border: `1px solid ${i === 0 ? T.line : T.lineSoft}` }}
+            >
+              <div className="flex items-start justify-between">
+                <div className="flex items-center gap-2">
+                  <span className="font-mono" style={{ fontSize: 10, color: T.faint }}>
+                    {String(i + 1).padStart(2, "0")}
+                  </span>
+                  <span className="font-mono font-bold" style={{ fontSize: 18, color: "#fafaf9", letterSpacing: "0.04em" }}>
+                    ${p.t}
+                  </span>
+                  <span
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleWatch(p.t);
+                    }}
+                    className="cursor-pointer p-1"
+                  >
+                    <Star
+                      size={15}
+                      style={{
+                        color: watch.includes(p.t) ? T.amberHot : T.faint,
+                        fill: watch.includes(p.t) ? T.amberHot : "none",
+                      }}
+                    />
+                  </span>
+                </div>
+                <div className="text-right">
+                  <div className="font-mono font-bold" style={{ fontSize: 22, color: scoreColor(p.score), lineHeight: 1 }}>
+                    {p.score}
+                  </div>
+                  <div className="font-mono" style={{ fontSize: 9, color: T.faint, letterSpacing: "0.12em" }}>
+                    CONVICTION
+                  </div>
+                </div>
+              </div>
+
+              <div className="font-mono mt-2" style={{ fontSize: 12, color: T.dim }}>
+                {p.p} · {p.g} gap · {p.f} float
+              </div>
+
+              <div className="flex flex-wrap gap-2 mt-2">
+                <Chip style={{ color: gradeColor(p.cg), border: `1px solid ${T.lineSoft}` }}>CAT {p.cg}</Chip>
+                <Chip style={dilStyle(p.dil)}>DIL {String(p.dil || "?").toUpperCase()}</Chip>
+                <Chip style={{ color: p.rot === "high" ? T.amberHot : T.dim, border: `1px solid ${T.lineSoft}` }}>
+                  ROT {String(p.rot || "?").toUpperCase()}
+                </Chip>
+              </div>
+
+              <div className="font-mono mt-2" style={{ fontSize: 11, color: "#d6d3d1", lineHeight: 1.5 }}>
+                {p.cat}
+              </div>
+              {p.note && (
+                <div className="font-mono mt-1" style={{ fontSize: 11, color: T.amber, lineHeight: 1.5 }}>
+                  ▸ {p.note}
+                </div>
+              )}
+            </button>
+          ))}
+        </div>
+
+        {/* footer */}
+        <div className="mt-6 font-mono text-center" style={{ fontSize: 10, color: T.faint, lineHeight: 1.7 }}>
+          Web-search data can lag live quotes — confirm on TradingView / Robinhood before entry.
+          <br />
+          Research tool, not financial advice. Low floats cut both ways.
+        </div>
+      </div>
+
+      {/* deep-dive sheet */}
+      {diveOpen && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center" style={{ background: "rgba(0,0,0,0.7)" }}>
+          <div
+            className="w-full max-w-md rounded-t-2xl p-5 overflow-y-auto"
+            style={{ background: "#14110c", border: `1px solid ${T.line}`, borderBottom: "none", maxHeight: "85vh" }}
+          >
+            <div className="flex items-center justify-between">
+              <div className="font-mono font-bold" style={{ fontSize: 16, color: T.amberHot, letterSpacing: "0.08em" }}>
+                ${diveTicker} · DEEP-DIVE
+              </div>
+              <button onClick={() => setDiveOpen(false)} className="p-2" style={{ color: T.dim }}>
+                <X size={18} />
+              </button>
+            </div>
+
+            {diveLoading && (
+              <div className="font-mono flex items-center gap-2 mt-5 mb-3" style={{ fontSize: 12, color: T.amber }}>
+                <RefreshCw size={14} className="animate-spin" /> Pulling catalyst + dilution recon…
+              </div>
+            )}
+
+            {diveError && (
+              <div className="font-mono mt-4 mb-2" style={{ fontSize: 12, color: "#f87171" }}>
+                {diveError}
+              </div>
+            )}
+
+            {dive && (
+              <div className="mt-4 flex flex-col gap-4">
+                <div
+                  className="font-mono font-bold text-center py-2 rounded-lg"
+                  style={{ ...verdictStyle(dive.verdict), letterSpacing: "0.2em", fontSize: 13 }}
+                >
+                  {String(dive.verdict || "watch").toUpperCase()}
+                </div>
+
+                <div>
+                  <div className="font-mono mb-1" style={{ fontSize: 10, color: T.faint, letterSpacing: "0.14em" }}>
+                    CATALYST
+                  </div>
+                  <div className="font-mono" style={{ fontSize: 12, color: "#e7e5e4", lineHeight: 1.6 }}>
+                    {dive.catalyst}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="font-mono mb-1" style={{ fontSize: 10, color: T.faint, letterSpacing: "0.14em" }}>
+                    DILUTION KILL-SWITCH
+                  </div>
+                  <div className="font-mono" style={{ fontSize: 12, color: "#e7e5e4", lineHeight: 1.6 }}>
+                    {dive.dilution}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  {[
+                    ["ENTRY", dive.entry],
+                    ["STOP", dive.stop],
+                    ["TARGET", dive.target],
+                  ].map(([label, val]) => (
+                    <div key={label} className="p-2 rounded-lg" style={{ border: `1px solid ${T.lineSoft}`, background: T.panel }}>
+                      <div className="font-mono" style={{ fontSize: 9, color: T.faint, letterSpacing: "0.12em" }}>
+                        {label}
+                      </div>
+                      <div className="font-mono mt-1" style={{ fontSize: 12, color: T.amberHot }}>
+                        {val || "—"}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="p-3 rounded-lg" style={{ border: `1px solid ${T.lineSoft}`, background: T.panel }}>
+                  <div className="flex items-center justify-between">
+                    <div className="font-mono" style={{ fontSize: 10, color: T.faint, letterSpacing: "0.12em" }}>
+                      R:R {dive.rr || "—"} · SIZE FOR $ RISK
+                    </div>
+                    <input
+                      value={riskUsd}
+                      onChange={(e) => updateRisk(e.target.value)}
+                      inputMode="decimal"
+                      className="font-mono text-right rounded px-2 py-1 w-20"
+                      style={{ background: "rgba(0,0,0,0.4)", border: `1px solid ${T.line}`, color: T.amberHot, fontSize: 12 }}
+                    />
+                  </div>
+                  {(() => {
+                    const r = parseFloat(riskUsd);
+                    const perShare = Number(dive.entryN) - Number(dive.stopN);
+                    if (!r || r <= 0 || !isFinite(perShare) || perShare <= 0) {
+                      return (
+                        <div className="font-mono mt-2" style={{ fontSize: 11, color: T.faint }}>
+                          Set a $ risk amount to size the trade off the stop distance.
+                        </div>
+                      );
+                    }
+                    const shares = Math.floor(r / perShare);
+                    const cost = shares * Number(dive.entryN);
+                    return (
+                      <div className="font-mono mt-2" style={{ fontSize: 12, color: "#e7e5e4", lineHeight: 1.6 }}>
+                        {shares} shares · ~${cost.toFixed(0)} position · ${perShare.toFixed(2)}/share at risk
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                <div>
+                  <div className="font-mono mb-1" style={{ fontSize: 10, color: T.faint, letterSpacing: "0.14em" }}>
+                    BIGGEST RISK
+                  </div>
+                  <div className="font-mono" style={{ fontSize: 12, color: "#fca5a5", lineHeight: 1.6 }}>
+                    {dive.risk}
+                  </div>
+                </div>
+
+                <div className="font-mono text-center" style={{ fontSize: 10, color: T.faint }}>
+                  Verify levels on TradingView before acting. Borderline call? Bring it back to Fable 5.
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
